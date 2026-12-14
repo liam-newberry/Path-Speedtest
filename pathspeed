@@ -1,0 +1,59 @@
+#!/bin/bash
+# pathspeed: internet speed test for macOS, a front end for Apple's networkQuality.
+set -u
+
+usage="usage: pathspeed [wifi|ethernet] [seconds]"
+
+pattern=
+case "${1:-}" in
+  wifi) pattern='^Wi-Fi$'; kind=$1; shift ;;
+  ethernet) pattern='Ethernet|LAN'; kind=$1; shift ;;
+  -h|--help) echo "$usage"; exit 0 ;;
+esac
+seconds=${1:-5}
+[[ $# -le 1 && $seconds =~ ^[1-9][0-9]*$ ]] || { echo "$usage" >&2; exit 2; }
+
+# -s: download then upload, not both at once. -M caps the whole run.
+args=(-c -s -M $((seconds * 2)))
+label="current connection"
+if [ -n "$pattern" ]; then
+  found=
+  # First matching port that has an IP address, so unplugged adapters are skipped.
+  for dev in $(networksetup -listallhardwareports |
+    awk -F': ' -v p="$pattern" '/^Hardware Port/ {m = $2 ~ p} /^Device/ && m {print $2}'); do
+    if ipconfig getifaddr "$dev" >/dev/null 2>&1; then found=$dev; break; fi
+  done
+  [ -n "$found" ] || { echo "pathspeed: no active $kind connection" >&2; exit 1; }
+  args+=(-I "$found")
+  label="$kind ($found)"
+fi
+
+# Fills over the longest the test can take; it may finish sooner.
+bar() {
+  local i pct full='####################'
+  for ((i = 0; ; i++)); do
+    kill -0 $$ 2>/dev/null || return
+    pct=$((i * 10 / seconds))
+    [ "$pct" -gt 99 ] && pct=99
+    printf '\r[%-20s] %3d%%' "${full:0:pct / 5}" "$pct" >&2
+    sleep 0.2
+  done
+}
+
+echo "Testing $label..."
+bar_pid=
+if [ -t 2 ]; then bar & bar_pid=$!; fi
+json=$(networkQuality "${args[@]}")
+if [ -n "$bar_pid" ]; then
+  kill "$bar_pid"
+  wait "$bar_pid" 2>/dev/null
+  printf '\r\033[K' >&2
+fi
+
+field() { plutil -extract "$1" raw -o - - <<<"$json" 2>/dev/null; }
+ping=$(field base_rtt) && down=$(field dl_throughput) && up=$(field ul_throughput) ||
+  { echo "pathspeed: test failed (try more seconds, or check your connection)" >&2; exit 1; }
+
+# Speeds arrive in bits per second.
+printf 'Ping:     %.0f ms\n' "$ping"
+awk -v d="$down" -v u="$up" 'BEGIN {printf "Download: %.1f Mbps\nUpload:   %.1f Mbps\n", d / 1e6, u / 1e6}'
